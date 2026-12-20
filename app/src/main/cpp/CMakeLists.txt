@@ -7,7 +7,8 @@ add_library(pixelpoint SHARED
     native.cpp
     core/bus.cpp
     core/cpu.cpp
-    core/cartridge.cpp)
+    core/cartridge.cpp
+    core/bios_hle.cpp)
 target_include_directories(pixelpoint PRIVATE core)
 target_compile_options(pixelpoint PRIVATE -O2)
 target_link_libraries(pixelpoint log)

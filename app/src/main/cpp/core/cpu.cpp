@@ -30,6 +30,9 @@ void ARM7TDMI::reset(bool skip_bios) {
     mode = MODE_SYS;
     fN = fZ = fC = fV = fF = thumb = false;
     total_cycles = 0;
+    undef_count = undef_pc = undef_op = 0;
+    last_unimpl_swi = -1;
+    intrwait_active = false;
     if (skip_bios) {
         fI = false;
         bank_sp[3] = 0x03007FE0;  // SVC
@@ -134,7 +137,18 @@ void ARM7TDMI::exception(uint32_t newmode, uint32_t vector, uint32_t lr, bool se
     branch(vector);
 }
 
-void ARM7TDMI::undefined() { exception(MODE_UND, 0x04, pc, false); }  // pc already = next instruction
+void ARM7TDMI::undefined() {
+    undef_count++;
+    undef_pc = exec_pc;
+    undef_op = cur_op;
+    exception(MODE_UND, 0x04, pc, false);  // pc already = next instruction
+}
+
+// ARM SWIs carry the function number in bits 23-16 of the comment field, Thumb SWIs in bits 7-0.
+void ARM7TDMI::do_swi(uint32_t n) {
+    if (!bus.real_bios && hle_swi(n)) return;
+    exception(MODE_SVC, 0x08, pc, false);
+}
 
 // ------------------------------------------------------------ ALU helpers
 
@@ -287,7 +301,11 @@ int ARM7TDMI::step() {
     cyc = 0;
     if (bus.halted) {
         if (bus.irq_wake()) bus.halted = false;
-        else { total_cycles += 1; return 1; }
+        else {
+            int c = bus.cycles_to_next_event();  // idle until the next video event
+            total_cycles += static_cast<uint64_t>(c);
+            return c;
+        }
     }
     if (bus.irq_line() && !fI) {
         // LR_irq = address of next instruction + 4 in both states (handlers return with SUBS PC,LR,#4)
@@ -304,6 +322,7 @@ int ARM7TDMI::step() {
         cyc += bus.cycles(exec_pc, 2, true);
         pc += 2;
         pc_off = 4;
+        cur_op = op;
         exec_thumb(op);
     } else {
         uint32_t op = bus.read32(exec_pc);
@@ -312,6 +331,7 @@ int ARM7TDMI::step() {
         cyc += bus.cycles(exec_pc, 4, true);
         pc += 4;
         pc_off = 8;
+        cur_op = op;
         exec_arm(op);
     }
     total_cycles += cyc;
@@ -361,7 +381,7 @@ void ARM7TDMI::exec_arm(uint32_t i) {
         }
         case 6: undefined(); return;  // coprocessor transfers: no coprocessors on the GBA
         default:
-            if (i & (1 << 24)) exception(MODE_SVC, 0x08, pc, false);  // SWI; pc = next instruction
+            if (i & (1 << 24)) do_swi((i >> 16) & 0xFF);  // SWI; pc = next instruction
             else undefined();                                         // coprocessor ops
             return;
     }
@@ -655,7 +675,7 @@ void ARM7TDMI::exec_thumb(uint16_t i) {
                 block_transfer(i & (1 << 11), false, true, false, true, (i >> 8) & 7, i & 0xFF);
             } else {
                 uint32_t cond = (i >> 8) & 15;
-                if (cond == 15) { exception(MODE_SVC, 0x08, pc, false); return; }  // SWI
+                if (cond == 15) { do_swi(i & 0xFF); return; }  // SWI
                 if (cond == 14) { undefined(); return; }
                 if (check_cond(cond)) branch(exec_pc + 4 + uint32_t(int32_t(int8_t(i & 0xFF)) * 2));
             }

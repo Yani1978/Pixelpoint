@@ -40,7 +40,7 @@ JNIEXPORT jstring JNICALL Java_com_pixelpoint_Native_loadRom(JNIEnv* env, jclass
 JNIEXPORT void JNICALL Java_com_pixelpoint_Native_runFrame(JNIEnv* env, jclass, jintArray out) {
     if (g_cpu) {
         uint64_t target = g_cpu->total_cycles + CYCLES_PER_FRAME;
-        while (g_cpu->total_cycles < target) g_cpu->step();
+        while (g_cpu->total_cycles < target) g_bus->tick(g_cpu->step());
     }
     // TODO(step 4): the PPU renders here. Until then the screen is black.
     std::vector<jint> black(W * H, static_cast<jint>(0xFF000000));
@@ -53,10 +53,15 @@ JNIEXPORT void JNICALL Java_com_pixelpoint_Native_setKeys(JNIEnv*, jclass, jint 
 
 JNIEXPORT jstring JNICALL Java_com_pixelpoint_Native_status(JNIEnv* env, jclass) {
     if (!g_cpu) return env->NewStringUTF("No ROM loaded");
-    char buf[160];
-    std::snprintf(buf, sizeof buf, "PC=%08X  %s  mode=%02X  cycles=%llu", g_cpu->pc_next(),
-                  g_cpu->thumb ? "Thumb" : "ARM", g_cpu->mode,
-                  static_cast<unsigned long long>(g_cpu->total_cycles));
+    char buf[320];
+    int n = std::snprintf(buf, sizeof buf, "PC=%08X  %s  mode=%02X  line=%u  cycles=%llu", g_cpu->pc_next(),
+                          g_cpu->thumb ? "Thumb" : "ARM", g_cpu->mode, g_bus->vcount,
+                          static_cast<unsigned long long>(g_cpu->total_cycles));
+    if (g_cpu->undef_count)
+        n += std::snprintf(buf + n, sizeof buf - n, "\nUNDEFINED x%u: last at %08X, opcode %08X",
+                           g_cpu->undef_count, g_cpu->undef_pc, g_cpu->undef_op);
+    if (g_cpu->last_unimpl_swi >= 0)
+        std::snprintf(buf + n, sizeof buf - n, "\nBIOS call 0x%02X not implemented yet", g_cpu->last_unimpl_swi);
     return env->NewStringUTF(buf);
 }
 

@@ -8,6 +8,8 @@
 namespace gba {
 
 // I/O register offsets (relative to 0x04000000)
+constexpr uint32_t IO_DISPSTAT = 0x004;
+constexpr uint32_t IO_VCOUNT = 0x006;
 constexpr uint32_t IO_KEYINPUT = 0x130;
 constexpr uint32_t IO_IE = 0x200;
 constexpr uint32_t IO_IF = 0x202;
@@ -21,6 +23,11 @@ public:
     Bus();
     void reset();
     bool load_bios(const std::vector<uint8_t>& data);  // must be exactly 16 KiB
+    bool real_bios = false;  // false = built-in stub BIOS (vectors + IRQ handler) with HLE SWI functions
+
+    // Video timing: 228 lines * 1232 cycles (1008 draw + 224 HBlank). Call after every CPU step.
+    void tick(int cycles);
+    int cycles_to_next_event() const;  // cycles until the next HBlank start / line end (>= 1)
 
     // Aligned-by-hardware accessors (low address bits are ignored for 16/32-bit).
     uint8_t read8(uint32_t a) const { return static_cast<uint8_t>(rd<1>(a)); }
@@ -62,6 +69,10 @@ public:
         io[IO_KEYINPUT + 1] = static_cast<uint8_t>(v >> 8);
     }
 
+    uint32_t line_cycle = 0;
+    uint16_t vcount = 0;
+    bool in_hblank = false;
+
     uint16_t io16(uint32_t off) const { return static_cast<uint16_t>(io[off] | (io[off + 1] << 8)); }
 
 private:
@@ -69,6 +80,8 @@ private:
     template <int N> void wr(uint32_t a, uint32_t v);
     uint8_t io_read8(uint32_t off) const;
     void io_write8(uint32_t off, uint8_t v);
+    void install_stub_bios();
+    void update_vcount_flag();
 };
 
 }  // namespace gba

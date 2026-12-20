@@ -60,7 +60,7 @@ int main(int argc, char** argv) {
             for (int k = 0; k < 8; k++) std::printf("r%d=%08X ", k, cpu.r[k]);
             std::printf("sp=%08X lr=%08X cpsr=%08X\n", cpu.r[13], cpu.r[14], cpu.cpsr());
         }
-        cpu.step();
+        bus.tick(cpu.step());
     }
     std::printf("Ran %ld steps, %llu cycles. PC=%08X CPSR=%08X\n", steps,
                 (unsigned long long)cpu.total_cycles, cpu.pc_next(), cpu.cpsr());

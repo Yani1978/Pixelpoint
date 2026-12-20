@@ -34,7 +34,10 @@ inline uint32_t vram_off(uint32_t a) {
 
 }  // namespace
 
-Bus::Bus() { reset(); }
+Bus::Bus() {
+    reset();
+    install_stub_bios();
+}
 
 void Bus::reset() {
     ewram.fill(0);
@@ -47,6 +50,9 @@ void Bus::reset() {
     io[IO_KEYINPUT] = 0xFF;  // all keys released (active low)
     io[IO_KEYINPUT + 1] = 0x03;
     halted = false;
+    line_cycle = 0;
+    vcount = 0;
+    in_hblank = false;
     cpu_pc = 0x08000000;
     last_fetch = 0;
     bios_latch = 0xE129F000;
@@ -55,7 +61,27 @@ void Bus::reset() {
 bool Bus::load_bios(const std::vector<uint8_t>& data) {
     if (data.size() != bios.size()) return false;
     std::memcpy(bios.data(), data.data(), bios.size());
+    real_bios = true;
     return true;
+}
+
+// Minimal BIOS image used when no real BIOS is supplied. Only the exception vectors and the
+// standard IRQ trampoline exist as real ARM code (words below are the genuine BIOS ones);
+// SWI functions are emulated in C++ (see bios_hle.cpp).
+void Bus::install_stub_bios() {
+    bios.fill(0);
+    auto put = [&](uint32_t addr, uint32_t w) { std::memcpy(&bios[addr], &w, 4); };
+    const uint32_t spin = 0xEAFFFFFE;  // B .
+    for (uint32_t v : {0x00u, 0x04u, 0x0Cu, 0x10u, 0x14u, 0x1Cu}) put(v, spin);
+    put(0x08, 0xE1B0F00E);  // MOVS PC,LR (only used if a SWI is not intercepted)
+    put(0x18, 0xEA000042);  // B 0x128
+    put(0x128, 0xE92D500F);  // STMFD SP!,{R0-R3,R12,LR}
+    put(0x12C, 0xE3A00301);  // MOV   R0,#0x04000000
+    put(0x130, 0xE28FE000);  // ADD   LR,PC,#0
+    put(0x134, 0xE510F004);  // LDR   PC,[R0,#-4]   ; user handler at 0x03FFFFFC
+    put(0x138, 0xE8BD500F);  // LDMFD SP!,{R0-R3,R12,LR}
+    put(0x13C, 0xE25EF004);  // SUBS  PC,LR,#4
+    real_bios = false;
 }
 
 // ---------------------------------------------------------------- reads
@@ -157,15 +183,58 @@ template void Bus::wr<4>(uint32_t, uint32_t);
 
 // ---------------------------------------------------------------- I/O
 
-uint8_t Bus::io_read8(uint32_t off) const { return io[off]; }
+uint8_t Bus::io_read8(uint32_t off) const { return io[off]; }  // DISPSTAT/VCOUNT live in io[] and are kept current by tick()
 
 void Bus::io_write8(uint32_t off, uint8_t v) {
     switch (off) {
         case IO_IF: case IO_IF + 1: io[off] &= static_cast<uint8_t>(~v); return;  // write 1 to clear
         case IO_KEYINPUT: case IO_KEYINPUT + 1: return;                            // read-only
+        case IO_DISPSTAT: io[off] = static_cast<uint8_t>((v & 0x38) | (io[off] & 0x07)); update_vcount_flag(); return;
+        case IO_DISPSTAT + 1: io[off] = v; update_vcount_flag(); return;           // LYC
+        case IO_VCOUNT: case IO_VCOUNT + 1: return;                                // read-only
         case IO_HALTCNT: io[off] = v; halted = true; return;  // HALT and STOP both idle for now
         default: io[off] = v; return;
     }
+}
+
+void Bus::update_vcount_flag() {
+    bool match = vcount == io[IO_DISPSTAT + 1];
+    bool was = io[IO_DISPSTAT] & 4;
+    if (match) io[IO_DISPSTAT] |= 4;
+    else io[IO_DISPSTAT] &= static_cast<uint8_t>(~4);
+    if (match && !was && (io[IO_DISPSTAT] & 0x20)) raise_irq(1u << 2);
+}
+
+void Bus::tick(int cycles) {
+    line_cycle += static_cast<uint32_t>(cycles);
+    for (;;) {
+        if (!in_hblank) {
+            if (line_cycle < 1008) break;
+            in_hblank = true;
+            io[IO_DISPSTAT] |= 2;
+            // TODO(verify with test ROMs): HBlank IRQ is raised on all 228 lines here (as mGBA does).
+            if (io[IO_DISPSTAT] & 0x10) raise_irq(1u << 1);
+        } else {
+            if (line_cycle < 1232) break;
+            line_cycle -= 1232;
+            in_hblank = false;
+            io[IO_DISPSTAT] &= static_cast<uint8_t>(~2);
+            vcount = static_cast<uint16_t>((vcount + 1) % 228);
+            io[IO_VCOUNT] = static_cast<uint8_t>(vcount);
+            if (vcount == 160) {
+                io[IO_DISPSTAT] |= 1;
+                if (io[IO_DISPSTAT] & 0x08) raise_irq(1u << 0);
+            } else if (vcount == 227) {
+                io[IO_DISPSTAT] &= static_cast<uint8_t>(~1);
+            }
+            update_vcount_flag();
+        }
+    }
+}
+
+int Bus::cycles_to_next_event() const {
+    int c = in_hblank ? 1232 - static_cast<int>(line_cycle) : 1008 - static_cast<int>(line_cycle);
+    return c < 1 ? 1 : c;
 }
 
 void Bus::raise_irq(uint16_t mask) {

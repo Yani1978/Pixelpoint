@@ -29,12 +29,19 @@ public:
     uint32_t spsr[6]{};
     uint64_t total_cycles = 0;
 
+    // Debug info: why did the game go wrong?
+    uint32_t undef_count = 0, undef_pc = 0, undef_op = 0;  // last undefined-instruction exception
+    int last_unimpl_swi = -1;                               // last BIOS call we do not emulate yet
+
 private:
     Bus& bus;
     uint32_t pc = 0;       // next instruction to fetch
     uint32_t exec_pc = 0;  // address of the instruction being executed
     uint32_t pc_off = 8;   // what reading R15 adds to exec_pc (8 ARM, 4 Thumb, 12 ARM reg-shift)
     int cyc = 0;
+    uint32_t cur_op = 0;
+    bool intrwait_active = false;
+    uint32_t intrwait_mask = 0;
 
     uint32_t bank_sp[6]{}, bank_lr[6]{}, fiq_hi[5]{}, usr_hi[5]{};
 
@@ -74,6 +81,8 @@ private:
     void arm_psr(uint32_t i);
     void exec_thumb(uint16_t i);
     void undefined();
+    void do_swi(uint32_t comment);  // HLE BIOS call, or a real SWI exception when a real BIOS is loaded
+    bool hle_swi(uint32_t n);       // bios_hle.cpp
 };
 
 }  // namespace gba
