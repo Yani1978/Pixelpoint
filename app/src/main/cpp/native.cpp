@@ -1,0 +1,63 @@
+#include <jni.h>
+
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "bus.hpp"
+#include "cpu.hpp"
+
+namespace {
+constexpr int W = 240, H = 160;
+constexpr uint64_t CYCLES_PER_FRAME = 280896;  // 228 lines * 1232 cycles
+
+std::unique_ptr<gba::Bus> g_bus;
+std::unique_ptr<gba::ARM7TDMI> g_cpu;
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jstring JNICALL Java_com_pixelpoint_Native_loadRom(JNIEnv* env, jclass, jbyteArray data) {
+    jsize n = env->GetArrayLength(data);
+    std::vector<uint8_t> rom(static_cast<size_t>(n));
+    env->GetByteArrayRegion(data, 0, n, reinterpret_cast<jbyte*>(rom.data()));
+
+    auto bus = std::make_unique<gba::Bus>();
+    std::string err;
+    if (!bus->cart.load(rom, &err)) return env->NewStringUTF(("ERROR: " + err).c_str());
+    g_bus = std::move(bus);
+    g_cpu = std::make_unique<gba::ARM7TDMI>(*g_bus);
+    g_cpu->reset(true);
+
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "%s (%s) - %zu KB - save: %s - header %s", g_bus->cart.title.c_str(),
+                  g_bus->cart.game_code.c_str(), g_bus->cart.rom.size() / 1024,
+                  gba::Cartridge::save_name(g_bus->cart.save), g_bus->cart.header_ok ? "OK" : "BAD");
+    return env->NewStringUTF(buf);
+}
+
+JNIEXPORT void JNICALL Java_com_pixelpoint_Native_runFrame(JNIEnv* env, jclass, jintArray out) {
+    if (g_cpu) {
+        uint64_t target = g_cpu->total_cycles + CYCLES_PER_FRAME;
+        while (g_cpu->total_cycles < target) g_cpu->step();
+    }
+    // TODO(step 4): the PPU renders here. Until then the screen is black.
+    std::vector<jint> black(W * H, static_cast<jint>(0xFF000000));
+    env->SetIntArrayRegion(out, 0, W * H, black.data());
+}
+
+JNIEXPORT void JNICALL Java_com_pixelpoint_Native_setKeys(JNIEnv*, jclass, jint mask) {
+    if (g_bus) g_bus->set_keys(static_cast<uint16_t>(mask));
+}
+
+JNIEXPORT jstring JNICALL Java_com_pixelpoint_Native_status(JNIEnv* env, jclass) {
+    if (!g_cpu) return env->NewStringUTF("No ROM loaded");
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "PC=%08X  %s  mode=%02X  cycles=%llu", g_cpu->pc_next(),
+                  g_cpu->thumb ? "Thumb" : "ARM", g_cpu->mode,
+                  static_cast<unsigned long long>(g_cpu->total_cycles));
+    return env->NewStringUTF(buf);
+}
+
+}  // extern "C"
