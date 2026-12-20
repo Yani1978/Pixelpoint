@@ -47,7 +47,7 @@ struct Rig {
         for (size_t k = 0; k < prog.size(); k++) bus.write32(at + 4 * k, prog[k]);
         cpu.set_pc(at);
     }
-    void run(int n) { while (n--) cpu.step(); }
+    void run(int n) { while (n--) bus.tick(cpu.step()); }
 };
 
 static void test_alu() {
@@ -161,6 +161,7 @@ static void test_exceptions() {
     {
         Rig t;
         { uint32_t w = 0xE1B0F00E; for (int k = 0; k < 4; k++) t.bus.bios[8 + k] = uint8_t(w >> (8 * k)); }  // BIOS stub: MOVS pc,lr
+        t.bus.real_bios = true;  // exercise the real SWI exception path (no HLE)
         t.load({MOVI(0, 1), 0xEF000000, MOVI(1, 2)});
         t.cpu.r[13] = 0x03007000;
         t.run(2);
@@ -235,6 +236,132 @@ static void test_thumb() {
     }
 }
 
+
+static const uint32_t BIOS_IF_ADDR = 0x03007FF8;
+
+static void test_video_timing() {
+    std::puts("video timing / vblank irq");
+    Rig t;
+    CHECK(t.bus.read16(0x04000006) == 0);
+    t.bus.tick(1007); CHECK((t.bus.read16(0x04000004) & 2) == 0);   // still drawing
+    t.bus.tick(1);    CHECK((t.bus.read16(0x04000004) & 2) != 0);   // HBlank starts at cycle 1008
+    t.bus.tick(224);  CHECK(t.bus.read16(0x04000006) == 1);         // next line
+    CHECK((t.bus.read16(0x04000004) & 2) == 0);
+    for (int i = 0; i < 159; i++) t.bus.tick(1232);                 // now at line 160
+    CHECK(t.bus.read16(0x04000006) == 160); CHECK(t.bus.read16(0x04000004) & 1);
+    for (int i = 0; i < 67; i++) t.bus.tick(1232);                  // line 227: VBlank flag cleared
+    CHECK(t.bus.read16(0x04000006) == 227); CHECK((t.bus.read16(0x04000004) & 1) == 0);
+    t.bus.tick(1232); CHECK(t.bus.read16(0x04000006) == 0);         // wraps after 228 lines
+    // VBlank IRQ only raised when enabled in DISPSTAT
+    Rig u;
+    for (int i = 0; i < 161; i++) u.bus.tick(1232);
+    CHECK((u.bus.read16(0x04000202) & 1) == 0);
+    Rig v;
+    v.bus.write16(0x04000004, 0x08);
+    for (int i = 0; i < 160; i++) v.bus.tick(1232);
+    CHECK(v.bus.read16(0x04000202) & 1);
+    // VCOUNT match IRQ (LYC = 5)
+    Rig w;
+    w.bus.write16(0x04000004, 0x0520);
+    for (int i = 0; i < 5; i++) w.bus.tick(1232);
+    CHECK(w.bus.read16(0x04000202) & 4); CHECK(w.bus.read16(0x04000004) & 4);
+    CHECK(w.bus.read16(0x04000006) == 5);
+    w.bus.write16(0x04000006, 99);                                  // VCOUNT is read-only
+    CHECK(w.bus.read16(0x04000006) == 5);
+}
+
+static void test_hle_bios() {
+    std::puts("hle bios");
+    // VBlankIntrWait with a game-style IRQ handler that sets BIOS_IF
+    {
+        Rig t;
+        uint32_t h = 0x03000100;
+        std::vector<uint32_t> handler = {
+            MOVI(0, 0x04000000), DPI(4, 0, 0, 0, 0x200),   // r0 = IE base 0x04000200
+            MOVI(1, 1), HDT(0, 1, 1, 0, 0, 1, 1, 2),        // STRH r1,[r0,#2]  (IF: ack VBlank)
+            MOVI(0, 0x03000000), DPI(4, 0, 0, 0, 0x7F00), DPI(4, 0, 0, 0, 0xF8),  // r0 = 0x03007FF8
+            HDT(1, 1, 1, 0, 0, 1, 1, 0),                    // LDRH r1,[r0]
+            DPI(12, 0, 1, 1, 1),                            // ORR r1,r1,#1
+            HDT(0, 1, 1, 0, 0, 1, 1, 0),                    // STRH r1,[r0]
+            0xE12FFF1E};                                    // BX LR
+        for (size_t k = 0; k < handler.size(); k++) t.bus.write32(h + 4 * k, handler[k]);
+        t.bus.write32(0x03007FFC, h);                        // user IRQ vector
+        t.bus.write16(0x04000200, 1);                        // IE: VBlank
+        t.bus.write16(0x04000004, 0x08);                     // DISPSTAT: VBlank IRQ enable
+        t.load({MOVI(0, 1), MOVI(1, 1), 0xEF050000, MOVI(5, 0x55)});
+        int cycles = 0;
+        while (t.cpu.r[5] != 0x55 && cycles < 700000) { int c = t.cpu.step(); t.bus.tick(c); cycles += c; }
+        CHECK(t.cpu.r[5] == 0x55);
+        CHECK(cycles > 160 * 1232 && cycles < 170 * 1232);   // woke at the first VBlank, not before
+        CHECK(t.cpu.mode == MODE_SYS);
+        CHECK(t.bus.read16(0x04000208) == 1);                // IntrWait enabled IME
+    }
+    // CpuSet: copy two halfwords
+    {
+        Rig t;
+        t.bus.write32(0x03000200, 0x11111111); t.bus.write32(0x03000204, 0x22222222);
+        t.load({MOVI(0, 0x03000000), DPI(4, 0, 0, 0, 0x200),      // r0 = src
+                DPI(4, 0, 0, 1, 0x100),                            // r1 = src + 0x100 = dst
+                MOVI(2, 2), 0xEF0B0000});                          // CpuSet, count = 2 halfwords
+        t.run(5);
+        CHECK(t.bus.read16(0x03000300) == 0x1111); CHECK(t.bus.read16(0x03000302) == 0x1111);
+        CHECK(t.bus.read16(0x03000304) == 0);
+    }
+    {
+        Rig t;  // Div: -7 / 2 = -3 rem -1, abs 3
+        t.load({DPI(15, 0, 0, 0, 6), MOVI(1, 2), 0xEF060000});   // r0 = ~6 = -7
+        t.run(3);
+        CHECK(int32_t(t.cpu.r[0]) == -3); CHECK(int32_t(t.cpu.r[1]) == -1); CHECK(t.cpu.r[3] == 3);
+    }
+    {
+        Rig t;  // Sqrt(1000000) = 1000
+        t.load({0xEF080000}); t.cpu.r[0] = 1000000; t.run(1);
+        CHECK(t.cpu.r[0] == 1000);
+        Rig u;  // Sqrt(0xFFFFFFFF) = 65535
+        u.load({0xEF080000}); u.cpu.r[0] = 0xFFFFFFFF; u.run(1);
+        CHECK(u.cpu.r[0] == 65535);
+    }
+    {
+        Rig t;  // LZ77: size 8, literals 'ABCD' then copy (len 4, disp 4)
+        // flags 0x08: blocks 0-3 are literals, block 4 is a back-reference
+        std::vector<uint8_t> src = {0x10, 0x08, 0x00, 0x00, 0x08, 'A', 'B', 'C', 'D', 0x10, 0x03};
+        for (size_t i = 0; i < src.size(); i++) t.bus.write8(0x03000400 + i, src[i]);
+        t.load({MOVI(0, 0x03000000), DPI(4, 0, 0, 0, 0x400), MOVI(1, 0x02000000), 0xEF110000});
+        t.run(4);
+        // 4 literals ABCD, then len=(1)+3=4, disp=(0<<8|3)+1=4 -> ABCD again
+        CHECK(t.bus.read8(0x02000000) == 'A'); CHECK(t.bus.read8(0x02000003) == 'D');
+        CHECK(t.bus.read8(0x02000004) == 'A'); CHECK(t.bus.read8(0x02000007) == 'D');
+    }
+    {
+        Rig t;  // RLUnComp: compressed run of 6 'Z' (flag 0x83 = 3 + 3)
+        std::vector<uint8_t> src = {0x30, 0x06, 0x00, 0x00, 0x83, 'Z'};
+        for (size_t i = 0; i < src.size(); i++) t.bus.write8(0x03000400 + i, src[i]);
+        t.load({MOVI(0, 0x03000000), DPI(4, 0, 0, 0, 0x400), MOVI(1, 0x02000000), 0xEF140000});
+        t.run(4);
+        CHECK(t.bus.read8(0x02000000) == 'Z'); CHECK(t.bus.read8(0x02000005) == 'Z'); CHECK(t.bus.read8(0x02000006) == 0);
+    }
+    {
+        Rig t;  // Thumb SWI (number in the low byte): Div 9 / 3
+        put16(t, BASE + 0x80, {0xDF06});
+        t.load({MOVI(0, 0x03000000), DPI(4, 0, 0, 0, 0x80), DPI(4, 0, 0, 0, 1), 0xE12FFF10});
+        t.run(4);
+        t.cpu.r[0] = 9; t.cpu.r[1] = 3; t.run(1);
+        CHECK(t.cpu.r[0] == 3); CHECK(t.cpu.r[1] == 0);
+    }
+    {
+        Rig t;  // unimplemented BIOS call is recorded for the status line, execution continues
+        t.load({0xEF3F0000, MOVI(2, 9)});
+        t.run(2);
+        CHECK(t.cpu.last_unimpl_swi == 0x3F); CHECK(t.cpu.r[2] == 9);
+    }
+    {
+        Rig t;  // undefined instruction is recorded with its address and opcode
+        t.load({0xE7F000F0});
+        t.run(1);
+        CHECK(t.cpu.undef_count == 1); CHECK(t.cpu.undef_pc == BASE); CHECK(t.cpu.undef_op == 0xE7F000F0);
+    }
+}
+
 static void test_bus() {
     std::puts("bus");
     Rig t;
@@ -263,7 +390,7 @@ static void test_bus() {
 
 int main() {
     test_bus(); test_alu(); test_shifter(); test_cond_branch(); test_memory();
-    test_block(); test_mul_swp(); test_exceptions(); test_thumb();
+    test_block(); test_mul_swp(); test_exceptions(); test_thumb(); test_video_timing(); test_hle_bios();
     std::printf("\n%d checks, %d failed\n", checks, failures);
     return failures ? 1 : 0;
 }
