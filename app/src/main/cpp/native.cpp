@@ -53,13 +53,21 @@ JNIEXPORT void JNICALL Java_com_pixelpoint_Native_setKeys(JNIEnv*, jclass, jint 
 
 JNIEXPORT jstring JNICALL Java_com_pixelpoint_Native_status(JNIEnv* env, jclass) {
     if (!g_cpu) return env->NewStringUTF("No ROM loaded");
-    char buf[320];
+    char buf[1100];
     int n = std::snprintf(buf, sizeof buf, "PC=%08X  %s  mode=%02X  line=%u  cycles=%llu", g_cpu->pc_next(),
                           g_cpu->thumb ? "Thumb" : "ARM", g_cpu->mode, g_bus->vcount,
                           static_cast<unsigned long long>(g_cpu->total_cycles));
-    if (g_cpu->undef_count)
-        n += std::snprintf(buf + n, sizeof buf - n, "\nUNDEFINED x%u: last at %08X, opcode %08X",
-                           g_cpu->undef_count, g_cpu->undef_pc, g_cpu->undef_op);
+    if (g_cpu->undef_count) {
+        n += std::snprintf(buf + n, sizeof buf - n, "\nUNDEFINED x%u at %08X, opcode %08X, cpsr %08X",
+                           g_cpu->undef_count, g_cpu->undef_pc, g_cpu->undef_op, g_cpu->undef_cpsr);
+        n += std::snprintf(buf + n, sizeof buf - n, "\nr0-3 %08X %08X %08X %08X  sp %08X lr %08X",
+                           g_cpu->undef_regs[0], g_cpu->undef_regs[1], g_cpu->undef_regs[2], g_cpu->undef_regs[3],
+                           g_cpu->undef_regs[13], g_cpu->undef_regs[14]);
+        n += std::snprintf(buf + n, sizeof buf - n, "\nLast instructions (oldest first):");
+        uint32_t total = g_cpu->trace_n < 8 ? g_cpu->trace_n : 8;
+        for (uint32_t k = g_cpu->trace_n - total; k < g_cpu->trace_n; k++)
+            n += std::snprintf(buf + n, sizeof buf - n, "\n  %08X: %08X", g_cpu->trace_pc[k & 15], g_cpu->trace_op[k & 15]);
+    }
     if (g_cpu->last_unimpl_swi >= 0)
         std::snprintf(buf + n, sizeof buf - n, "\nBIOS call 0x%02X not implemented yet", g_cpu->last_unimpl_swi);
     return env->NewStringUTF(buf);

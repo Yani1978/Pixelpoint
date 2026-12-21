@@ -32,6 +32,9 @@ public:
     // Debug info: why did the game go wrong?
     uint32_t undef_count = 0, undef_pc = 0, undef_op = 0;  // last undefined-instruction exception
     int last_unimpl_swi = -1;                               // last BIOS call we do not emulate yet
+    // Ring buffer of the last executed instructions; frozen at the first undefined instruction.
+    uint32_t trace_pc[16]{}, trace_op[16]{}, trace_n = 0;
+    uint32_t undef_regs[15]{}, undef_cpsr = 0;               // registers at the first undefined instruction
 
 private:
     Bus& bus;

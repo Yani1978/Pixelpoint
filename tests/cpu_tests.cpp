@@ -349,6 +349,35 @@ static void test_hle_bios() {
         CHECK(t.cpu.r[0] == 3); CHECK(t.cpu.r[1] == 0);
     }
     {
+        Rig t;  // SoftReset must honour the flag at 0x03007FFA (regression: flag used to be cleared before reading)
+        t.bus.iwram[0x7FFA] = 1;
+        t.load({0xEF000000});
+        t.run(1);
+        CHECK(t.cpu.pc_next() == 0x02000000); CHECK(t.bus.iwram[0x7FFA] == 0);
+        Rig u;
+        u.load({0xEF000000});
+        u.run(1);
+        CHECK(u.cpu.pc_next() == 0x08000000);
+    }
+    {
+        Rig t;  // CMP with Rd=R15 and S=1 copies SPSR into CPSR (gba-tests ARM #234); r8 is banked in FIQ
+        t.load({MOVI(8, 32), MOVI(0, 0x11), AL | 0x0129F000, MOVI(8, 64),
+                MOVI(0, 0x1F), AL | 0x0169F000 /* MSR SPSR_fc, r0 */, 0xE15FF000});
+        t.run(7);
+        CHECK(t.cpu.mode == MODE_SYS); CHECK(t.cpu.r[8] == 32);
+    }
+    {
+        Rig t;  // 32 KiB SRAM is mirrored twice in the 64 KiB window (no Flash)
+        t.bus.write8(0x0E000000, 0x5A);
+        CHECK(t.bus.read8(0x0E008000) == 0x5A);
+    }
+    {
+        Rig t;  // BIOS read after a SWI returns the value the real BIOS leaves behind
+        t.load({MOVI(0, 4), 0xEF080000, 0xE3A01000 /*MOV r1,#0*/, 0xE5911000 /*LDR r1,[r1]*/});
+        t.run(4);
+        CHECK(t.cpu.r[1] == 0xE3A02004);
+    }
+    {
         Rig t;  // unimplemented BIOS call is recorded for the status line, execution continues
         t.load({0xEF3F0000, MOVI(2, 9)});
         t.run(2);

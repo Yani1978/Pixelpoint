@@ -31,6 +31,7 @@ void ARM7TDMI::reset(bool skip_bios) {
     fN = fZ = fC = fV = fF = thumb = false;
     total_cycles = 0;
     undef_count = undef_pc = undef_op = 0;
+    trace_n = 0;
     last_unimpl_swi = -1;
     intrwait_active = false;
     if (skip_bios) {
@@ -141,12 +142,19 @@ void ARM7TDMI::undefined() {
     undef_count++;
     undef_pc = exec_pc;
     undef_op = cur_op;
+    if (undef_count == 1) {
+        for (int k = 0; k < 15; k++) undef_regs[k] = r[k];
+        undef_cpsr = cpsr();
+    }
     exception(MODE_UND, 0x04, pc, false);  // pc already = next instruction
 }
 
 // ARM SWIs carry the function number in bits 23-16 of the comment field, Thumb SWIs in bits 7-0.
 void ARM7TDMI::do_swi(uint32_t n) {
-    if (!bus.real_bios && hle_swi(n)) return;
+    if (!bus.real_bios && hle_swi(n)) {
+        bus.bios_latch = 0xE3A02004;  // value the BIOS leaves behind after returning from a SWI (gba-tests bios #2)
+        return;
+    }
     exception(MODE_SVC, 0x08, pc, false);
 }
 
@@ -323,15 +331,17 @@ int ARM7TDMI::step() {
         pc += 2;
         pc_off = 4;
         cur_op = op;
+        if (!undef_count) { trace_pc[trace_n & 15] = exec_pc; trace_op[trace_n & 15] = op; trace_n++; }
         exec_thumb(op);
     } else {
         uint32_t op = bus.read32(exec_pc);
         bus.last_fetch = op;
-        if (exec_pc < 0x4000) bus.bios_latch = op;
+        if (exec_pc < 0x4000) bus.bios_latch = bus.read32((exec_pc + 8) & ~3u);  // BIOS reads see the prefetched opcode
         cyc += bus.cycles(exec_pc, 4, true);
         pc += 4;
         pc_off = 8;
         cur_op = op;
+        if (!undef_count) { trace_pc[trace_n & 15] = exec_pc; trace_op[trace_n & 15] = op; trace_n++; }
         exec_arm(op);
     }
     total_cycles += cyc;
@@ -443,7 +453,12 @@ void ARM7TDMI::arm_dataproc(uint32_t i) {
         case 14: logic(a & ~op2); break;
         default: logic(~op2); break;
     }
-    if (test) return;
+    if (test) {
+        // Quirk (verified by gba-tests ARM #234): TST/TEQ/CMP/CMN with Rd=R15 and S=1 copy SPSR into CPSR,
+        // overwriting the flags just computed, and do not branch.
+        if (rd == 15) restore_spsr();
+        return;
+    }
     if (rd == 15) {
         if (S) restore_spsr();
         branch(res);

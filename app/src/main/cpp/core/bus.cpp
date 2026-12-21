@@ -81,6 +81,7 @@ void Bus::install_stub_bios() {
     put(0x134, 0xE510F004);  // LDR   PC,[R0,#-4]   ; user handler at 0x03FFFFFC
     put(0x138, 0xE8BD500F);  // LDMFD SP!,{R0-R3,R12,LR}
     put(0x13C, 0xE25EF004);  // SUBS  PC,LR,#4
+    put(0x144, 0xE55EC002);  // real BIOS word two instructions after the IRQ return; visible via BIOS open-bus (gba-tests bios #4)
     real_bios = false;
 }
 
@@ -125,7 +126,9 @@ uint32_t Bus::rd(uint32_t a) const {
         }
         case 0xE: case 0xF: {
             // SRAM sits on an 8-bit bus: wider reads see the byte replicated.
-            uint32_t b = sram[a & 0xFFFF];
+            // 32 KiB SRAM chips repeat twice inside the 64 KiB window; Flash chips are a full 64 KiB.
+            uint32_t mask = (cart.save == SaveType::Flash512 || cart.save == SaveType::Flash1M) ? 0xFFFF : 0x7FFF;
+            uint32_t b = sram[a & mask];
             return N == 1 ? b : (N == 2 ? b * 0x0101u : b * 0x01010101u);
         }
         default: return sub<N>(last_fetch, a);
@@ -168,7 +171,8 @@ void Bus::wr(uint32_t a, uint32_t v) {
             break;
         case 0xE: case 0xF:
             // TODO(step 3): Flash/EEPROM command state machines.
-            sram[a & 0xFFFF] = static_cast<uint8_t>(v >> (N == 1 ? 0 : (a & 3) * 8));
+            sram[a & ((cart.save == SaveType::Flash512 || cart.save == SaveType::Flash1M) ? 0xFFFFu : 0x7FFFu)] =
+                static_cast<uint8_t>(v >> (N == 1 ? 0 : (a & 3) * 8));
             break;
         default: break;  // BIOS, ROM and unmapped regions ignore writes
     }

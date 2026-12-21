@@ -75,8 +75,8 @@ bool ARM7TDMI::hle_swi(uint32_t n) {
 
     switch (n) {
         case 0x00: {  // SoftReset
+            bool to_ram = bus.iwram[0x7FFA] != 0;  // read the return-address flag BEFORE the clear below
             for (uint32_t i = 0x7E00; i < 0x8000; i++) bus.iwram[i] = 0;
-            bool to_ram = bus.iwram[0x7FFA] != 0;
             set_cpsr(MODE_SVC); r[13] = 0x03007FE0;
             set_cpsr(MODE_IRQ); r[13] = 0x03007FA0;
             set_cpsr(MODE_SYS); r[13] = 0x03007F00;
